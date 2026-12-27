@@ -1,26 +1,12 @@
 # nihira-dotfiles
 
-Modular Hyprland Lua dotfiles with instant Solid/Glass mode and zero-restart live theming, built for [nihira-shell](https://github.com/trentquacks/nihira-shell).
+Clean Hyprland dotfiles for [nihira-shell](https://github.com/trentquacks/nihira-shell).
 
 ## Preview
 
 <p align="center">
-  <img src="preview/live-switch.gif" alt="Live Solid/Glass toggle and theme sync" width="780"><br>
-  <sub>Live Solid ↔ Glass toggle and theme sync across Nautilus, Kitty, Neovim, and Hyprland</sub>
+  <img src="preview/live-switch.gif" alt="nihira-dotfiles preview" width="780">
 </p>
-
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <img src="preview/hero-glass.png" alt="Glass mode" width="100%"><br>
-      <sub>Glass</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="preview/hero-solid.png" alt="Solid mode" width="100%"><br>
-      <sub>Solid</sub>
-    </td>
-  </tr>
-</table>
 
 ## Install
 
@@ -61,12 +47,12 @@ stow --no-folding -d ~/nihira-dotfiles -t ~/.config .config
 <details>
 <summary>What's included & packages</summary>
 
-### Highlights
+### Included
 
-- **Hyprland Lua** (`.config/hypr/conf/*.lua`) — modular config with zero-reload `hyprctl eval "NihiraTheme.sync()"` for borders and allowlisted glass opacity.
-- **Live theme hook** (`home/bin/nihira-theme-hook`) — keeps Kitty, Neovim, GTK 3 / Firefox (`Nihira-Live-{A,B}`), GTK 4 / Nautilus, Vesktop (in-place `quickCss.css`), Yazi, and Hyprland synced from `nihira-shell`.
-- **Local GTK 4 live-CSS shim** (`extras/gtk4-live-css/`) — lightweight `LD_PRELOAD` watcher scoped to Nautilus so open windows reload `gtk-4.0/gtk.css` live without replacing Arch's `gtk4` package.
-- **Apps** — Kitty, Neovim, Vesktop (`midnight`), Yazi, Fontconfig, and Bash (with inlined `chafa` banner).
+- **Hyprland** (`.config/hypr/hyprland.lua` + `conf/*.lua`) — split Lua config with live `hyprctl eval "NihiraTheme.sync()"` updates.
+- **Theme hook** (`home/bin/nihira-theme-hook`) — syncs Kitty, Neovim, GTK 3 / Firefox (`Nihira-Live-{A,B}`), GTK 4 / Nautilus, Vesktop (in-place `quickCss.css`), Yazi, and Hyprland live from `nihira-shell`.
+- **GTK 4 live-CSS shim** (`extras/gtk4-live-css/`) — local `LD_PRELOAD` watcher scoped to Nautilus so open windows reload `gtk-4.0/gtk.css` live without replacing Arch's `gtk4` package.
+- **Apps** — Kitty, Neovim, Vesktop (`midnight`), Yazi, Fontconfig, and Bash.
 
 ### Packages (Arch)
 
@@ -92,7 +78,7 @@ Shell: [nihira-shell](https://github.com/trentquacks/nihira-shell)
 | :--- | :--- |
 | `Super + A` / `Super + E` | Terminal (`kitty`) / File manager (`nautilus`) |
 | `Super + P` / `Super + Shift + V` | App launcher / Clipboard (`nihira-shell`) |
-| `Super + Shift + G` | Toggle Solid ↔ Glass |
+| `Super + Shift + G` | Toggle Solid / Glass |
 | `Super + Shift + T` / `Super + Shift + W` | Theme picker / Wallpaper picker |
 | `Super + L` / `Ctrl + Alt + Del` | Lock screen / Power menu |
 | `Super + C` / `Super + V` | Close window / Toggle float (900×700 centered) |

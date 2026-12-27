@@ -503,12 +503,12 @@ def apply_gtk(p: dict[str, Any]) -> str:
         win_bg = hex_to_rgba(c["bgGlass"], op)
         view_bg = "transparent"
         list_bg = hex_to_rgba(c["surface"], max(0.60, op - 0.12))
-        sb_bg = hex_to_rgba(c["surface"], max(0.65, op - 0.08))
+        sb_bg = hex_to_rgba(c["surface"], min(0.95, op + 0.07))
         hb_bg = hex_to_rgba(c["bgGlass"], min(0.92, op - 0.02))
         gtk3_hb_bg = hex_to_rgba(c["bgGlass"], op)
         nautilus_win_bg = "transparent"
-        nautilus_sb_bg = hex_to_rgba(c["bgGlass"], op)
-        nautilus_content_bg = hex_to_rgba(c["bgGlass"], min(0.94, op + 0.05))
+        nautilus_sb_bg = hex_to_rgba(c["surface"], min(0.95, op + 0.07))
+        nautilus_content_bg = hex_to_rgba(c["bgGlass"], op)
         card_bg = hex_to_rgba(c["surfaceElevated"], min(0.95, op + 0.07))
         hover_bg = hex_to_rgba(c["surfaceHover"], min(0.96, op + 0.08))
     else:
