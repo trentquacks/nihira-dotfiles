@@ -1,0 +1,919 @@
+#!/usr/bin/env python3
+"""Personal onThemeChange hook for nihira-shell.
+
+Reads ~/.config/nihira-shell/{config.json,state.json,themes/<id>.json} directly
+(no duplicate palette files) and syncs:
+  - ~/.local/state/nihira-shell/theme.env (for hyprland.lua, Neovim live watcher, .bashrc banner)
+  - Kitty (colors + independent desktop glass opacity + live SIGUSR1 reload)
+  - GTK 3 / Firefox & GTK 4 (alternating ~/.local/share/themes/Nihira-Live-{A,B} wrapper themes
+    for instant native live reload in GTK 3/Firefox/plain GTK 4, ~/.config/gtk-4.0/gtk.css for
+    libadwaita + local libgtk4-live-css.so watcher shim, settings.ini, gsettings, idle Nautilus cleanup)
+  - Vesktop (quickCss.css written in-place preserving inode so Vencord's fs.watch fires every time)
+  - Yazi (theme.toml, skipped on surface-only toggles)
+  - Hyprland (zero-reload `hyprctl eval "NihiraTheme.sync()"` with `reload config-only` fallback;
+    skipped when NIHIRA_TRIGGER=startup)
+"""
+
+from __future__ import annotations
+
+import datetime
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+# Independent desktop window glass opacity (decoupled from nihira-shell's island glassOpacity).
+# Can be overridden at runtime with NIHIRA_DESKTOP_OPACITY (e.g. "0.88").
+DEFAULT_DESKTOP_GLASS_OPACITY = 0.85
+
+HOME = Path.home()
+XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or (HOME / ".config"))
+XDG_DATA = Path(os.environ.get("XDG_DATA_HOME") or (HOME / ".local/share"))
+XDG_STATE = Path(os.environ.get("XDG_STATE_HOME") or (HOME / ".local/state"))
+
+LIVE_GTK_SLOTS = ("Nihira-Live-A", "Nihira-Live-B")
+
+NIHIRA_CFG_DIR = XDG_CONFIG / "nihira-shell"
+NIHIRA_STATE_DIR = XDG_STATE / "nihira-shell"
+THEME_ENV_PATH = NIHIRA_STATE_DIR / "theme.env"
+LOG_PATH = NIHIRA_STATE_DIR / "hook.log"
+LOCK_PATH = NIHIRA_STATE_DIR / "hook.lock"
+
+HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+# Libadwaita / GNOME 47+ accent-color enum RGB references
+GNOME_ACCENTS: dict[str, tuple[int, int, int]] = {
+    "blue": (0x35, 0x84, 0xE4),
+    "teal": (0x21, 0x90, 0xA4),
+    "green": (0x3A, 0x94, 0x4A),
+    "yellow": (0xC8, 0x88, 0x00),
+    "orange": (0xED, 0x5B, 0x00),
+    "red": (0xE6, 0x2D, 0x42),
+    "pink": (0xD5, 0x61, 0x99),
+    "purple": (0x91, 0x41, 0xAC),
+    "slate": (0x6F, 0x83, 0x96),
+}
+
+# Mapping from nihira-shell theme IDs to installed Neovim colorscheme + variant
+NVIM_SCHEME_MAP: dict[str, tuple[str, str]] = {
+    "tokyo-night-moon": ("tokyonight-moon", "moon"),
+    "tokyo-night-day": ("tokyonight-day", "day"),
+    "catppuccin-mocha": ("catppuccin-mocha", "mocha"),
+    "dracula": ("dracula", "default"),
+    "everforest-dark": ("everforest", "hard"),
+    "oled-obsidian": ("tokyonight-night", "night"),
+    "flat-blue": ("tokyonight-night", "night"),
+    "nord": ("tokyonight-storm", "storm"),
+    "rose-pine": ("catppuccin-mocha", "mocha"),
+}
+
+FALLBACK_COLORS: dict[str, str] = {
+    "bgSolid": "#07080d",
+    "bgGlass": "#0c0f1a",
+    "surface": "#151826",
+    "surfaceElevated": "#1e2236",
+    "surfaceHover": "#292f4a",
+    "border": "#c8d3f5",
+    "fg": "#e2e8ff",
+    "fgMuted": "#8b95c4",
+    "fgDim": "#58618a",
+    "accent": "#82aaff",
+    "accentFg": "#0b0d17",
+    "red": "#ff757f",
+    "orange": "#ff966c",
+    "yellow": "#ffc777",
+    "green": "#c3e88d",
+    "cyan": "#86e1fc",
+    "blue": "#82aaff",
+    "purple": "#c099ff",
+}
+
+
+def is_hex(value: Any) -> bool:
+    return isinstance(value, str) and bool(HEX_RE.match(value.strip()))
+
+
+def hex_to_rgb(h: str) -> tuple[int, int, int]:
+    h = h.strip().lstrip("#")
+    return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+
+def rgb_to_hex(r: float, g: float, b: float) -> str:
+    ri = max(0, min(255, round(r)))
+    gi = max(0, min(255, round(g)))
+    bi = max(0, min(255, round(b)))
+    return f"#{ri:02x}{gi:02x}{bi:02x}"
+
+
+def hex_to_rgba(h: str, alpha: float, spaced: bool = True) -> str:
+    r, g, b = hex_to_rgb(h)
+    a = f"{max(0.0, min(1.0, alpha)):.2f}"
+    if spaced:
+        return f"rgba({r}, {g}, {b}, {a})"
+    return f"rgba({r},{g},{b},{a})"
+
+
+def mix_hex(a: str, b: str, t: float) -> str:
+    ar, ag, ab = hex_to_rgb(a)
+    br, bg, bb = hex_to_rgb(b)
+    return rgb_to_hex(ar + (br - ar) * t, ag + (bg - ag) * t, ab + (bb - ab) * t)
+
+
+def contrast_fg(accent_hex: str) -> str:
+    r, g, b = hex_to_rgb(accent_hex)
+    lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+    return "#0b0d17" if lum > 0.62 else "#ffffff"
+
+
+def closest_gnome_accent(accent_hex: str) -> str:
+    r, g, b = hex_to_rgb(accent_hex)
+    best_name = "blue"
+    best_dist = float("inf")
+    for name, (ar, ag, ab) in GNOME_ACCENTS.items():
+        # Redmean-weighted RGB distance for closer human hue matching
+        rmean = (r + ar) / 2.0
+        dr, dg, db = r - ar, g - ag, b - ab
+        dist = (2 + rmean / 256.0) * dr * dr + 4 * dg * dg + (2 + (255 - rmean) / 256.0) * db * db
+        if dist < best_dist:
+            best_dist = dist
+            best_name = name
+    return best_name
+
+
+def read_json(path: Path) -> dict[str, Any]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def write_text_atomic(path: Path, content: str) -> None:
+    target = path.resolve() if path.is_symlink() else path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.tmp.{os.getpid()}"
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def write_text_inplace(path: Path, content: str) -> None:
+    """Write file contents in-place while preserving the file's inode.
+
+    Required for single-file inotify watchers such as Vesktop/Vencord
+    (`fs.watch(quickCss.css)`), which permanently detach after an atomic
+    `os.replace()` swaps out the inode.
+    """
+    target = path.resolve() if path.is_symlink() else path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    data = content.encode("utf-8")
+    fd = os.open(target, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        view = memoryview(data)
+        written = 0
+        while written < len(data):
+            written += os.write(fd, view[written:])
+        os.ftruncate(fd, len(data))
+    finally:
+        os.close(fd)
+
+
+def run_cmd(args: list[str], capture: bool = False) -> subprocess.CompletedProcess[str] | None:
+    if not shutil.which(args[0]):
+        return None
+    try:
+        return subprocess.run(
+            args,
+            check=False,
+            text=True,
+            stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+            stderr=subprocess.PIPE if capture else subprocess.DEVNULL,
+            timeout=5,
+        )
+    except Exception:
+        return None
+
+
+def append_log(lines: list[str]) -> None:
+    try:
+        NIHIRA_STATE_DIR.mkdir(parents=True, exist_ok=True)
+        existing: list[str] = []
+        if LOG_PATH.exists():
+            existing = LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()
+        merged = (existing + lines)[-200:]
+        LOG_PATH.write_text("\n".join(merged) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def load_palette() -> dict[str, Any]:
+    cfg = read_json(NIHIRA_CFG_DIR / "config.json")
+    st = read_json(NIHIRA_CFG_DIR / "state.json")
+    appearance = cfg.get("appearance") or {}
+
+    theme_id = (os.environ.get("NIHIRA_THEME") or appearance.get("theme") or "tokyo-night-moon").strip()
+    surface = (os.environ.get("NIHIRA_SURFACE") or appearance.get("surfaceMode") or "solid").strip().lower()
+    if surface not in ("glass", "solid"):
+        surface = "solid"
+
+    theme_json: dict[str, Any] = {}
+    for candidate in (NIHIRA_CFG_DIR / "themes" / f"{theme_id}.json",):
+        if candidate.is_file():
+            theme_json = read_json(candidate)
+            break
+
+    mode = (os.environ.get("NIHIRA_MODE") or theme_json.get("mode") or "dark").strip().lower()
+    if mode not in ("dark", "light"):
+        mode = "dark"
+    name = str(theme_json.get("name") or theme_id)
+
+    raw_colors = theme_json.get("colors") or {}
+    c = {k: (raw_colors[k].strip() if is_hex(raw_colors.get(k)) else v) for k, v in FALLBACK_COLORS.items()}
+
+    # Resolve effective accent matching Theme.qml / Go ResolveAccent precedence
+    env_accent = (os.environ.get("NIHIRA_ACCENT") or "").strip()
+    override_accent = str(appearance.get("accentOverride") or "").strip()
+    extracted_accent = str(st.get("extractedAccent") or "").strip()
+    from_wp = bool(appearance.get("accentFromWallpaper"))
+
+    if is_hex(env_accent):
+        accent = env_accent
+    elif is_hex(override_accent):
+        accent = override_accent
+    elif from_wp and is_hex(extracted_accent):
+        accent = extracted_accent
+    else:
+        accent = c["accent"]
+
+    accent_fg = c["accentFg"] if accent.lower() == c["accent"].lower() else contrast_fg(accent)
+
+    # Desktop glass opacity is intentionally independent of the island's glassOpacity
+    desktop_opacity = DEFAULT_DESKTOP_GLASS_OPACITY
+    env_desktop_op = (os.environ.get("NIHIRA_DESKTOP_OPACITY") or "").strip()
+    if env_desktop_op:
+        try:
+            desktop_opacity = max(0.30, min(1.0, float(env_desktop_op)))
+        except ValueError:
+            pass
+
+    trigger = (os.environ.get("NIHIRA_TRIGGER") or "theme").strip().lower()
+    no_hypr = trigger == "startup" or os.environ.get("NIHIRA_NO_HYPR", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    is_light = mode == "light"
+    is_glass = surface == "glass"
+
+    nvim_scheme, nvim_variant = NVIM_SCHEME_MAP.get(
+        theme_id,
+        ("tokyonight-day", "day") if is_light else ("tokyonight-moon", "moon"),
+    )
+
+    return {
+        "id": theme_id,
+        "name": name,
+        "mode": mode,
+        "surface": surface,
+        "trigger": trigger,
+        "is_light": is_light,
+        "is_glass": is_glass,
+        "desktop_opacity": desktop_opacity,
+        "no_hypr": no_hypr,
+        "colors": c,
+        "accent": accent,
+        "accent_fg": accent_fg,
+        "nvim_scheme": nvim_scheme,
+        "nvim_variant": nvim_variant,
+    }
+
+
+def write_theme_env(p: dict[str, Any]) -> None:
+    c = p["colors"]
+    active_bg = c["bgGlass"] if p["is_glass"] else c["bgSolid"]
+    hypr_active = hex_to_rgba(p["accent"], 0.90, spaced=False)
+    hypr_inactive = hex_to_rgba(c["surfaceHover"], 0.45, spaced=False)
+
+    content = "\n".join(
+        [
+            f"MODE={p['mode']}",
+            f"FX={p['surface']}",
+            f"PALETTE={p['id']}",
+            f"NAME={p['name']}",
+            f"ACTIVE_BG={active_bg}",
+            f"BG_SOLID={c['bgSolid']}",
+            f"BG_GLASS={c['bgGlass']}",
+            f"SURFACE={c['surface']}",
+            f"FG={c['fg']}",
+            f"FG_MUTED={c['fgMuted']}",
+            f"ACCENT={p['accent']}",
+            f"ACCENT_FG={p['accent_fg']}",
+            f"HYPR_ACTIVE={hypr_active}",
+            f"HYPR_INACTIVE={hypr_inactive}",
+            f"GLASS_OPACITY={p['desktop_opacity']:.2f}",
+            f"NVIM_COLORSCHEME={p['nvim_scheme']}",
+            f"NVIM_VARIANT={p['nvim_variant']}",
+            "",
+        ]
+    )
+    write_text_atomic(THEME_ENV_PATH, content)
+
+
+def apply_kitty(p: dict[str, Any]) -> str:
+    kitty_themes = XDG_CONFIG / "kitty/themes"
+    if not kitty_themes.is_dir():
+        return "kitty:skipped(no-dir)"
+
+    c = p["colors"]
+    is_light = p["is_light"]
+    bg = c["bgGlass"] if p["is_glass"] else c["bgSolid"]
+    tab_bg = c["bgSolid"] if p["is_glass"] else c["surface"]
+    opacity = f"{p['desktop_opacity']:.2f}" if p["is_glass"] else "1.0"
+
+    sel_bg = mix_hex(bg, p["accent"], 0.28)
+    bright_target = "#000000" if is_light else "#ffffff"
+    bright_t = 0.14 if is_light else 0.16
+
+    ansi = [
+        c["surface"] if not is_light else c["surfaceHover"],
+        c["red"],
+        c["green"],
+        c["yellow"],
+        c["blue"],
+        c["purple"],
+        c["cyan"],
+        c["fgMuted"],
+        c["fgDim"],
+        mix_hex(c["red"], bright_target, bright_t),
+        mix_hex(c["green"], bright_target, bright_t),
+        mix_hex(c["yellow"], bright_target, bright_t),
+        mix_hex(c["blue"], bright_target, bright_t),
+        mix_hex(c["purple"], bright_target, bright_t),
+        mix_hex(c["cyan"], bright_target, bright_t),
+        c["fg"],
+    ]
+
+    conf = "\n".join(
+        [
+            f"## Managed by nihira-theme-hook ({p['name']} / {p['surface']})",
+            f"background {bg}",
+            f"foreground {c['fg']}",
+            f"selection_background {sel_bg}",
+            f"selection_foreground {c['fg']}",
+            f"url_color {c['cyan']}",
+            f"cursor {c['fg']}",
+            f"cursor_text_color {bg}",
+            "",
+            f"tab_bar_background {tab_bg}",
+            f"tab_bar_margin_color {bg}",
+            f"active_tab_background {p['accent']}",
+            f"active_tab_foreground {p['accent_fg']}",
+            f"inactive_tab_background {tab_bg}",
+            f"inactive_tab_foreground {c['fgMuted']}",
+            "",
+            f"active_border_color {p['accent']}",
+            f"inactive_border_color {c['surfaceElevated']}",
+            "",
+            *[f"color{i} {col}" for i, col in enumerate(ansi)],
+            "",
+        ]
+    )
+
+    write_text_atomic(kitty_themes / "opacity.conf", f"background_opacity {opacity}\n")
+    write_text_atomic(kitty_themes / "current.conf", conf)
+    run_cmd(["pkill", "-USR1", "kitty"])
+    return "kitty:ok"
+
+
+def update_gtk_ini(ini_path: Path, gtk_theme: str, prefer_dark: int) -> None:
+    if not ini_path.exists():
+        return
+    target = ini_path.resolve() if ini_path.is_symlink() else ini_path
+    lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    has_theme = False
+    has_dark = False
+    out: list[str] = []
+    for line in lines:
+        if line.startswith("gtk-theme-name="):
+            out.append(f"gtk-theme-name={gtk_theme}")
+            has_theme = True
+        elif line.startswith("gtk-application-prefer-dark-theme="):
+            out.append(f"gtk-application-prefer-dark-theme={prefer_dark}")
+            has_dark = True
+        else:
+            out.append(line)
+    if not has_theme:
+        out.append(f"gtk-theme-name={gtk_theme}")
+    if not has_dark:
+        out.append(f"gtk-application-prefer-dark-theme={prefer_dark}")
+    write_text_atomic(target, "\n".join(out) + "\n")
+
+
+def cleanup_idle_nautilus() -> str:
+    """Quit Nautilus's lingering background D-Bus daemon only when 0 Nautilus windows are open."""
+    if not shutil.which("nautilus"):
+        return ""
+    pg = run_cmd(["pgrep", "-x", "nautilus"], capture=True)
+    if not pg or pg.returncode != 0:
+        return ""
+    clients = run_cmd(["hyprctl", "clients", "-j"], capture=True)
+    if not clients or clients.returncode != 0:
+        return ""
+    try:
+        items = json.loads(clients.stdout)
+    except Exception:
+        return ""
+    open_nautilus = any(
+        "nautilus" in str(item.get("class") or "").lower()
+        or "nautilus" in str(item.get("initialClass") or "").lower()
+        for item in items
+        if isinstance(item, dict)
+    )
+    if not open_nautilus:
+        run_cmd(["nautilus", "-q"])
+        return "+nautilus-daemon-reset"
+    return "+nautilus-open"
+
+
+def find_base_gtk_css(theme_name: str, subdir: str) -> Path | None:
+    """Locate an installed base GTK theme stylesheet to @import into Nihira-Live-{A,B}."""
+    for root in (HOME / ".themes", XDG_DATA / "themes", Path("/usr/share/themes")):
+        candidate = root / theme_name / subdir / "gtk.css"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def pick_next_live_gtk_slot() -> str:
+    """Alternate between Nihira-Live-A and Nihira-Live-B so gsettings always triggers a live reload."""
+    cur = run_cmd(["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"], capture=True)
+    cur_val = cur.stdout.strip().strip("'\"") if cur and cur.returncode == 0 else ""
+    return LIVE_GTK_SLOTS[1] if cur_val == LIVE_GTK_SLOTS[0] else LIVE_GTK_SLOTS[0]
+
+
+def write_live_gtk_theme_slot(slot: str, base_theme: str, gtk3_css: str, gtk4_css: str) -> None:
+    """Write a lightweight wrapper theme under ~/.local/share/themes/<slot> for live GTK 3/4 reload."""
+    slot_dir = XDG_DATA / "themes" / slot
+    index_ini = "\n".join(
+        [
+            "[Desktop Entry]",
+            "Type=X-GNOME-Metatheme",
+            f"Name={slot}",
+            "Comment=Dynamic live theme managed by nihira-theme-hook",
+            "Encoding=UTF-8",
+            "",
+            "[X-GNOME-Metatheme]",
+            f"GtkTheme={slot}",
+            "",
+        ]
+    )
+    write_text_atomic(slot_dir / "index.theme", index_ini)
+
+    for subdir, body in (("gtk-3.0", gtk3_css), ("gtk-4.0", gtk4_css)):
+        base_css = find_base_gtk_css(base_theme, subdir)
+        prefix = f'@import url("{base_css.as_uri()}");\n\n' if base_css else ""
+        full_css = prefix + body
+        write_text_atomic(slot_dir / subdir / "gtk.css", full_css)
+        write_text_atomic(slot_dir / subdir / "gtk-dark.css", full_css)
+
+
+def apply_gtk(p: dict[str, Any]) -> str:
+    c = p["colors"]
+    is_light = p["is_light"]
+    is_glass = p["is_glass"]
+    op = p["desktop_opacity"]
+
+    scheme = "prefer-light" if is_light else "prefer-dark"
+    base_gtk_theme = "Colloid-Light" if is_light else "Colloid-Dark"
+    prefer_dark = 0 if is_light else 1
+    gnome_accent = closest_gnome_accent(p["accent"])
+
+    border_alpha = 0.14 if is_light else 0.10
+    border_rgba = hex_to_rgba(c["border"], border_alpha)
+
+    if is_glass:
+        win_bg = hex_to_rgba(c["bgGlass"], op)
+        view_bg = "transparent"
+        list_bg = hex_to_rgba(c["surface"], max(0.60, op - 0.12))
+        sb_bg = hex_to_rgba(c["surface"], max(0.65, op - 0.08))
+        hb_bg = hex_to_rgba(c["bgGlass"], min(0.92, op - 0.02))
+        gtk3_hb_bg = hex_to_rgba(c["bgGlass"], op)
+        nautilus_win_bg = "transparent"
+        nautilus_sb_bg = hex_to_rgba(c["bgGlass"], op)
+        nautilus_content_bg = hex_to_rgba(c["bgGlass"], min(0.94, op + 0.05))
+        card_bg = hex_to_rgba(c["surfaceElevated"], min(0.95, op + 0.07))
+        hover_bg = hex_to_rgba(c["surfaceHover"], min(0.96, op + 0.08))
+    else:
+        win_bg = c["bgSolid"]
+        view_bg = c["bgSolid"]
+        list_bg = c["surface"]
+        sb_bg = c["surface"]
+        hb_bg = c["bgSolid"]
+        gtk3_hb_bg = c["surface"]
+        nautilus_win_bg = c["bgSolid"]
+        nautilus_sb_bg = c["surface"]
+        nautilus_content_bg = c["bgSolid"]
+        card_bg = c["surfaceElevated"]
+        hover_bg = c["surfaceHover"]
+
+    gtk4_dir = XDG_CONFIG / "gtk-4.0"
+    gtk3_dir = XDG_CONFIG / "gtk-3.0"
+    gtk4_dir.mkdir(parents=True, exist_ok=True)
+    gtk3_dir.mkdir(parents=True, exist_ok=True)
+
+    # Clear legacy symlinks / dark override files that would shadow gtk.css
+    for stale in (gtk4_dir / "assets", gtk4_dir / "gtk-dark.css"):
+        if stale.is_symlink() or stale.is_file():
+            stale.unlink(missing_ok=True)
+    if (gtk4_dir / "gtk.css").is_symlink():
+        (gtk4_dir / "gtk.css").unlink(missing_ok=True)
+
+    gtk4_css = f"""/* Managed by nihira-theme-hook ({p['id']} / {p['surface']}) */
+@define-color accent_color {p['accent']};
+@define-color accent_bg_color {p['accent']};
+@define-color accent_fg_color {p['accent_fg']};
+@define-color window_bg_color {win_bg};
+@define-color window_fg_color {c['fg']};
+@define-color view_bg_color {view_bg};
+@define-color view_fg_color {c['fg']};
+@define-color headerbar_bg_color {hb_bg};
+@define-color headerbar_fg_color {c['fg']};
+@define-color headerbar_border_color transparent;
+@define-color sidebar_bg_color {sb_bg};
+@define-color sidebar_fg_color {c['fg']};
+@define-color sidebar_border_color {border_rgba};
+@define-color secondary_sidebar_bg_color {sb_bg};
+@define-color secondary_sidebar_fg_color {c['fg']};
+@define-color card_bg_color {card_bg};
+@define-color card_fg_color {c['fg']};
+@define-color popover_bg_color {card_bg};
+@define-color popover_fg_color {c['fg']};
+@define-color dialog_bg_color {card_bg};
+@define-color dialog_fg_color {c['fg']};
+@define-color destructive_bg_color {c['red']};
+@define-color warning_bg_color {c['yellow']};
+@define-color success_bg_color {c['green']};
+
+window.background, window.csd {{ background-color: {win_bg}; color: {c['fg']}; border: none; outline: none; box-shadow: none; }}
+popover.background {{ background-color: transparent; }}
+.view, iconview, textview text, textview border, treeview.view {{ background-color: {view_bg}; color: {c['fg']}; }}
+listview, listbox {{ background-color: {list_bg}; color: {c['fg']}; }}
+.navigation-sidebar, scrolledwindow > .navigation-sidebar {{ background-color: {sb_bg}; color: {c['fg']}; border-right: 1px solid {border_rgba}; }}
+headerbar, notebook > header, actionbar {{ background-color: {hb_bg}; color: {c['fg']}; border: none; box-shadow: none; margin-top: 0; }}
+toolbarview > .top-bar {{ background-color: {hb_bg}; box-shadow: none; border: none; margin-top: 0; }}
+.card, card, popover.background > contents, .osd {{ background-color: {card_bg}; color: {c['fg']}; border: 1px solid {border_rgba}; }}
+window.nautilus-window,
+window.nautilus-window.background,
+window.nautilus-window.csd {{ background-color: {nautilus_win_bg}; --sidebar-border-color: transparent; --secondary-sidebar-border-color: transparent; border: none; outline: none; box-shadow: none; }}
+window.nautilus-window .sidebar-pane,
+window.nautilus-window .sidebar-pane:backdrop,
+window.nautilus-window .sidebar-pane:dir(ltr),
+window.nautilus-window .sidebar-pane:dir(rtl) {{ background-color: {nautilus_sb_bg}; border: none; box-shadow: none; }}
+window.nautilus-window .sidebar-pane headerbar,
+window.nautilus-window .sidebar-pane toolbarview > .top-bar,
+window.nautilus-window .sidebar-pane .navigation-sidebar,
+window.nautilus-window .sidebar-pane scrolledwindow,
+window.nautilus-window .sidebar-pane listview,
+window.nautilus-window .sidebar-pane placessidebar {{ background-color: transparent; border-right: none; }}
+window.nautilus-window .content-pane,
+window.nautilus-window .content-pane:backdrop {{ background-color: {nautilus_content_bg}; border: none; box-shadow: none; }}
+window.nautilus-window .content-pane headerbar,
+window.nautilus-window .content-pane toolbarview > .top-bar,
+window.nautilus-window .content-pane .view,
+window.nautilus-window .content-pane scrolledwindow,
+window.nautilus-window .content-pane listview,
+window.nautilus-window .content-pane gridview,
+window.nautilus-window .content-pane columnview,
+window.nautilus-window .content-pane .nautilus-list-view,
+window.nautilus-window .content-pane .nautilus-grid-view {{ background-color: transparent; }}
+window.nautilus-window separator {{ background-color: transparent; border: none; box-shadow: none; }}
+window.nautilus-window .sidebar-pane listview > row,
+window.nautilus-window .content-pane headerbar,
+window.nautilus-window .content-pane toolbarview > .top-bar,
+window.nautilus-window .content-pane columnview > header > button {{ border: none; box-shadow: none; }}
+windowcontrols > button {{ min-width: 14px; min-height: 14px; padding: 4px; background: none; border: none; box-shadow: none; }}
+windowcontrols > button > image {{ min-width: 14px; min-height: 14px; padding: 0; border-radius: 9999px; -gtk-icon-size: 10px; color: transparent; box-shadow: none; border: none; transition: opacity 150ms ease, color 150ms ease; }}
+windowcontrols > button.close > image {{ background-color: {c['red']}; }}
+windowcontrols > button.minimize > image {{ background-color: {c['yellow']}; }}
+windowcontrols > button.maximize > image {{ background-color: {c['green']}; }}
+windowcontrols > button:backdrop > image {{ opacity: 0.55; }}
+windowcontrols > button:hover > image,
+windowcontrols > button:active > image {{ color: {p['accent_fg']}; opacity: 1; }}
+"""
+
+    gtk3_css = f"""/* Managed by nihira-theme-hook ({p['id']} / {p['surface']}) */
+@define-color theme_bg_color {win_bg};
+@define-color theme_base_color {list_bg};
+@define-color theme_fg_color {c['fg']};
+@define-color theme_text_color {c['fg']};
+@define-color theme_selected_bg_color {p['accent']};
+@define-color theme_selected_fg_color {p['accent_fg']};
+@define-color theme_unfocused_bg_color {win_bg};
+@define-color theme_unfocused_base_color {list_bg};
+@define-color theme_unfocused_fg_color {c['fg']};
+@define-color theme_unfocused_text_color {c['fg']};
+@define-color theme_unfocused_selected_bg_color {p['accent']};
+@define-color theme_unfocused_selected_fg_color {p['accent_fg']};
+@define-color insensitive_bg_color {sb_bg};
+@define-color insensitive_base_color {sb_bg};
+@define-color borders {border_rgba};
+@define-color unfocused_borders {border_rgba};
+@define-color warning_color {c['yellow']};
+@define-color error_color {c['red']};
+@define-color success_color {c['green']};
+@define-color wm_title {c['fg']};
+@define-color wm_border {border_rgba};
+
+.background {{ background-color: {win_bg}; color: {c['fg']}; }}
+list, listbox, .view, iconview, textview text, textview border, treeview.view, viewport {{ background-color: {list_bg}; color: {c['fg']}; }}
+list row:hover, listbox row:hover, treeview.view:hover {{ background-color: {hover_bg}; }}
+list row:selected, listbox row:selected, treeview.view:selected {{ background-color: {p['accent']}; color: {p['accent_fg']}; }}
+.sidebar, placessidebar {{ background-color: {sb_bg}; color: {c['fg']}; border-right: 1px solid {border_rgba}; }}
+headerbar, headerbar:backdrop, headerbar.titlebar, headerbar.titlebar:backdrop, notebook > header, actionbar, menubar, toolbar {{ background-color: {gtk3_hb_bg}; color: {c['fg']}; border: none; box-shadow: none; }}
+filechooser #pathbarbox {{ border-bottom: 1px solid {border_rgba}; box-shadow: none; }}
+paned > separator {{ background-color: {border_rgba}; background-image: none; min-width: 1px; min-height: 1px; }}
+notebook > stack {{ background-color: {win_bg}; color: {c['fg']}; }}
+entry, spinbutton, button, combobox button.combo {{ background-color: {card_bg}; color: {c['fg']}; border-color: {border_rgba}; }}
+button:hover, combobox button.combo:hover {{ background-color: {hover_bg}; }}
+popover.background, .osd {{ background-color: {card_bg}; color: {c['fg']}; border: 1px solid {border_rgba}; }}
+#MozillaGtkWidget textview,
+#MozillaGtkWidget textview.view,
+#MozillaGtkWidget textview text,
+#MozillaGtkWidget entry,
+#MozillaGtkWidget popover.background {{ background-color: {c['surface']}; color: {c['fg']}; }}
+headerbar button.titlebutton,
+.titlebar button.titlebutton {{ min-width: 14px; min-height: 14px; padding: 0; margin: 0 4px; border-radius: 9999px; border: none; box-shadow: none; background-image: none; color: transparent; transition: opacity 150ms ease, color 150ms ease; }}
+headerbar button.titlebutton.close,
+.titlebar button.titlebutton.close {{ background-color: {c['red']}; }}
+headerbar button.titlebutton.minimize,
+.titlebar button.titlebutton.minimize {{ background-color: {c['yellow']}; }}
+headerbar button.titlebutton.maximize,
+.titlebar button.titlebutton.maximize {{ background-color: {c['green']}; }}
+headerbar button.titlebutton:backdrop,
+.titlebar button.titlebutton:backdrop {{ opacity: 0.55; }}
+headerbar button.titlebutton:hover,
+headerbar button.titlebutton:active,
+.titlebar button.titlebutton:hover,
+.titlebar button.titlebutton:active {{ color: {p['accent_fg']}; opacity: 1; }}
+"""
+
+    # Keep ~/.config/gtk-4.0/gtk.css updated for libadwaita apps (startup + local libgtk4-live-css.so shim).
+    write_text_atomic(gtk4_dir / "gtk.css", gtk4_css)
+
+    # Clear ~/.config/gtk-3.0/gtk.css so GTK 3's startup USER provider (priority 800) never shadows
+    # live theme swaps (priority 200) in Firefox and GTK 3 apps.
+    write_text_atomic(
+        gtk3_dir / "gtk.css",
+        "/* Managed by nihira-theme-hook: GTK 3 rules live in ~/.local/share/themes/Nihira-Live-{A,B} */\n",
+    )
+
+    update_gtk_ini(gtk3_dir / "settings.ini", base_gtk_theme, prefer_dark)
+    update_gtk_ini(gtk4_dir / "settings.ini", base_gtk_theme, prefer_dark)
+
+    live_slot = base_gtk_theme
+    if shutil.which("gsettings"):
+        live_slot = pick_next_live_gtk_slot()
+        write_live_gtk_theme_slot(live_slot, base_gtk_theme, gtk3_css, gtk4_css)
+
+        # Live-update dark/light, accent, and GTK 3 / Firefox / plain GTK 4 theme without Adwaita flash
+        run_cmd(["gsettings", "set", "org.gnome.desktop.interface", "color-scheme", scheme])
+        run_cmd(["gsettings", "set", "org.gnome.desktop.interface", "accent-color", gnome_accent])
+        run_cmd(["gsettings", "set", "org.gnome.desktop.interface", "gtk-theme", live_slot])
+
+    naut_note = cleanup_idle_nautilus()
+    return f"gtk:ok({live_slot}/{base_gtk_theme},{gnome_accent}{naut_note})"
+
+
+def apply_vesktop(p: dict[str, Any]) -> str:
+    settings_dir = XDG_CONFIG / "vesktop/settings"
+    if not settings_dir.is_dir():
+        return "vesktop:skipped(no-dir)"
+
+    c = p["colors"]
+    is_light = p["is_light"]
+    is_glass = p["is_glass"]
+
+    if is_glass:
+        bg1 = c["surfaceElevated"]
+        bg2 = c["surface"]
+        bg3 = mix_hex(c["bgGlass"], c["surface"], 0.45)
+        bg4 = c["bgGlass"]
+    else:
+        bg1 = c["surfaceElevated"]
+        bg2 = c["surface"]
+        bg3 = mix_hex(c["bgSolid"], c["surface"], 0.55)
+        bg4 = c["bgSolid"]
+
+    tint = "0%" if is_light else "100%"
+    hover = f"hsla(0, 0%, {tint}, 0.06)"
+    active = f"hsla(0, 0%, {tint}, 0.10)"
+    active2 = f"hsla(0, 0%, {tint}, 0.15)"
+    msg_hover = f"hsla(0, 0%, {tint}, 0.04)"
+    border_rgba = hex_to_rgba(c["border"], 0.14 if is_light else 0.10)
+
+    css = f"""/* Managed by nihira-theme-hook ({p['name']} / {p['surface']}) */
+:root, .theme-dark, .theme-light, .visual-refresh {{
+    --text-0: {p['accent_fg']} !important;
+    --text-1: {c['fg']} !important;
+    --text-2: {c['fg']} !important;
+    --text-3: {c['fg']} !important;
+    --text-4: {c['fgMuted']} !important;
+    --text-5: {c['fgDim']} !important;
+    --bg-1: {bg1} !important;
+    --bg-2: {bg2} !important;
+    --bg-3: {bg3} !important;
+    --bg-4: {bg4} !important;
+    --bg-floating: {bg2} !important;
+    --hover: {hover} !important;
+    --active: {active} !important;
+    --active-2: {active2} !important;
+    --message-hover: {msg_hover} !important;
+    --border-light: {border_rgba} !important;
+    --border: {border_rgba} !important;
+    --button-border: {border_rgba} !important;
+    --blue-1: {c['cyan']} !important;
+    --blue-2: {p['accent']} !important;
+    --blue-3: {p['accent']} !important;
+    --blue-4: {c['blue']} !important;
+    --blue-5: {c['blue']} !important;
+    --accent-1: {c['cyan']} !important;
+    --accent-2: {p['accent']} !important;
+    --accent-3: {p['accent']} !important;
+    --accent-4: {c['blue']} !important;
+    --accent-5: {c['blue']} !important;
+    --accent-new: {p['accent']} !important;
+    --red-1: {c['red']} !important;
+    --red-2: {c['red']} !important;
+    --red-3: {c['red']} !important;
+    --green-1: {c['green']} !important;
+    --green-2: {c['green']} !important;
+    --green-3: {c['green']} !important;
+    --yellow-1: {c['yellow']} !important;
+    --yellow-2: {c['yellow']} !important;
+    --yellow-3: {c['yellow']} !important;
+    --purple-1: {c['purple']} !important;
+    --purple-2: {c['purple']} !important;
+    --purple-3: {c['purple']} !important;
+}}
+
+[class*="textBadge"], [class*="numberBadge"] {{
+    background-color: {p['accent']} !important;
+    color: {p['accent_fg']} !important;
+}}
+"""
+    write_text_inplace(settings_dir / "quickCss.css", css)
+    return "vesktop:ok"
+
+
+def apply_yazi(p: dict[str, Any]) -> str:
+    if p["trigger"] == "surface":
+        return "yazi:skipped(surface)"
+    yazi_dir = XDG_CONFIG / "yazi"
+    if not yazi_dir.is_dir():
+        return "yazi:skipped(no-dir)"
+
+    c = p["colors"]
+    toml = f"""# Managed by nihira-theme-hook ({p['name']})
+[mgr]
+cwd = {{ fg = "{c['cyan']}" }}
+hovered = {{ reversed = true }}
+preview_hovered = {{ underline = true }}
+find_keyword = {{ fg = "{c['yellow']}", bold = true, italic = true, underline = true }}
+find_position = {{ fg = "{c['purple']}", bg = "reset", bold = true, italic = true }}
+marker_copied = {{ fg = "{c['green']}", bg = "{c['green']}" }}
+marker_cut = {{ fg = "{c['red']}", bg = "{c['red']}" }}
+marker_marked = {{ fg = "{c['cyan']}", bg = "{c['cyan']}" }}
+marker_selected = {{ fg = "{c['yellow']}", bg = "{c['yellow']}" }}
+count_copied = {{ fg = "{p['accent_fg']}", bg = "{c['green']}" }}
+count_cut = {{ fg = "{p['accent_fg']}", bg = "{c['red']}" }}
+count_selected = {{ fg = "{p['accent_fg']}", bg = "{c['yellow']}" }}
+border_symbol = "│"
+border_style = {{ fg = "{c['fgDim']}" }}
+
+[tabs]
+active = {{ fg = "{p['accent_fg']}", bg = "{p['accent']}", bold = true }}
+inactive = {{ fg = "{p['accent']}", bg = "{c['surfaceElevated']}" }}
+
+[mode]
+normal_main = {{ fg = "{p['accent_fg']}", bg = "{p['accent']}", bold = true }}
+normal_alt = {{ fg = "{p['accent']}", bg = "{c['surfaceElevated']}" }}
+select_main = {{ fg = "{p['accent_fg']}", bg = "{c['red']}", bold = true }}
+select_alt = {{ fg = "{c['red']}", bg = "{c['surfaceElevated']}" }}
+unset_main = {{ fg = "{p['accent_fg']}", bg = "{c['purple']}", bold = true }}
+unset_alt = {{ fg = "{c['purple']}", bg = "{c['surfaceElevated']}" }}
+
+[status]
+sep_left = {{ open = "", close = "" }}
+sep_right = {{ open = "", close = "" }}
+perm_sep = {{ fg = "{c['fgDim']}" }}
+perm_type = {{ fg = "{c['blue']}" }}
+perm_read = {{ fg = "{c['yellow']}" }}
+perm_write = {{ fg = "{c['red']}" }}
+perm_exec = {{ fg = "{c['green']}" }}
+progress_label = {{ fg = "{c['fg']}", bold = true }}
+progress_normal = {{ fg = "{c['green']}", bg = "{c['surfaceElevated']}" }}
+progress_error = {{ fg = "{c['red']}", bg = "{c['surfaceElevated']}" }}
+
+[input]
+border = {{ fg = "{p['accent']}" }}
+title = {{}}
+value = {{}}
+selected = {{ reversed = true }}
+
+[which]
+mask = {{ bg = "{c['surfaceElevated']}" }}
+cand = {{ fg = "{c['cyan']}" }}
+rest = {{ fg = "{c['fgMuted']}" }}
+desc = {{ fg = "{c['purple']}" }}
+separator = "  "
+separator_style = {{ fg = "{c['fgDim']}" }}
+
+[confirm]
+border = {{ fg = "{p['accent']}" }}
+title = {{ fg = "{p['accent']}" }}
+content = {{}}
+list = {{}}
+btn_yes = {{ reversed = true }}
+btn_no = {{}}
+
+[notify]
+title_info = {{ fg = "{c['cyan']}" }}
+title_warn = {{ fg = "{c['yellow']}" }}
+title_error = {{ fg = "{c['red']}" }}
+
+[help]
+on = {{ fg = "{c['cyan']}" }}
+run = {{ fg = "{c['purple']}" }}
+desc = {{ fg = "{c['fgMuted']}" }}
+hovered = {{ reversed = true, bold = true }}
+footer = {{ fg = "{c['surfaceElevated']}", bg = "{c['fg']}" }}
+"""
+    write_text_atomic(yazi_dir / "theme.toml", toml)
+    return "yazi:ok"
+
+
+def apply_hyprland(p: dict[str, Any]) -> str:
+    if p["no_hypr"]:
+        return f"hyprland:skipped({p['trigger']})"
+    if not shutil.which("hyprctl"):
+        return "hyprland:skipped(no-hyprctl)"
+    ev = run_cmd(["hyprctl", "eval", "NihiraTheme.sync()"], capture=True)
+    if ev and ev.returncode == 0:
+        combined = ((ev.stdout or "") + (ev.stderr or "")).strip().lower()
+        if "error" not in combined and "attempt to" not in combined and "nil value" not in combined:
+            return "hyprland:ok(eval)"
+    res = run_cmd(["hyprctl", "reload", "config-only"])
+    if res and res.returncode == 0:
+        return "hyprland:ok(reload)"
+    return "hyprland:warn(reload-failed)"
+
+
+def main() -> int:
+    NIHIRA_STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with LOCK_PATH.open("w", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        p = load_palette()
+        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        results: list[str] = []
+        errors: list[str] = []
+
+        for label, fn in (
+            ("env", write_theme_env),
+            ("kitty", apply_kitty),
+            ("gtk", apply_gtk),
+            ("vesktop", apply_vesktop),
+            ("yazi", apply_yazi),
+            ("hyprland", apply_hyprland),
+        ):
+            try:
+                res = fn(p)
+                results.append(res or f"{label}:ok")
+            except Exception as exc:
+                errors.append(f"{label}:ERR({exc})")
+                results.append(f"{label}:ERR")
+
+        summary = (
+            f"[{ts}] trigger={p['trigger']} theme={p['id']} mode={p['mode']} surface={p['surface']} "
+            f"accent={p['accent']} desktopOpacity={p['desktop_opacity']:.2f} | "
+            + " ".join(results)
+        )
+        log_lines = [summary] + [f"  ! {e}" for e in errors]
+        append_log(log_lines)
+
+        if errors:
+            for e in errors:
+                print(e, file=sys.stderr)
+            return 1
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

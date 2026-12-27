@@ -93,6 +93,7 @@ return {
 				group = format_sync_grp,
 			})
 			return {
+				gopls_remote_auto = false,
 				lsp_cfg = {capabilities = capabilities},
 				lsp_inlay_hints = {
 					enable = false, -- <-- Add this line
@@ -160,7 +161,16 @@ return {
 				}),
 				matching = { disallow_symbol_nonprefix_matching = false },
 			})
+
 		end,
+	},
+	-- Auto bracket or string
+	{
+		'windwp/nvim-autopairs',
+		event = "InsertEnter",
+		config = true
+		-- use opts = {} for passing setup options
+		-- this is equivalent to setup({}) function
 	},
 }
 
