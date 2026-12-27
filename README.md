@@ -1,53 +1,104 @@
-# Preview
-[![image](./preview/preview1.png)](https://github.com/trentquacks/transparent-arch-theme/blob/main/preview/preview1.png?raw=true)
+# nihira-dotfiles
 
-# What
-Hyprland dotfiles with modular Lua configuration (`hyprland.lua` + `conf/*.lua`), live Solid/Glass switching, and synced desktop theming via `nihira-shell` and `bin/nihira-theme-hook`.
+Modular Hyprland Lua dotfiles with instant Solid/Glass mode and zero-restart live theming, built for [nihira-shell](https://github.com/trentquacks/nihira-shell).
 
-# Installation
-Requires `stow`. Back up any conflicting files (like `~/.bashrc`) first.
+## Preview
+
+<p align="center">
+  <img src="preview/live-switch.gif" alt="Live Solid/Glass toggle and theme sync" width="780"><br>
+  <sub>Live Solid ↔ Glass toggle and theme sync across Nautilus, Kitty, Neovim, and Hyprland</sub>
+</p>
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="preview/hero-glass.png" alt="Glass mode" width="100%"><br>
+      <sub>Glass</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="preview/hero-solid.png" alt="Solid mode" width="100%"><br>
+      <sub>Solid</sub>
+    </td>
+  </tr>
+</table>
+
+## Install
 
 ```bash
-git clone https://github.com/trentquacks/transparent-arch-theme.git ~/dotfiles
-mkdir -p ~/.config
+curl -fsSL https://raw.githubusercontent.com/trentquacks/nihira-dotfiles/main/install.sh | bash
+```
 
-stow --no-folding -d ~/dotfiles -t ~ home
-stow --no-folding -d ~/dotfiles -t ~/.config .config
+Conflicting files are automatically backed up to `~/.local/state/nihira-dotfiles/` before stowing. On Arch Linux, pass `--deps` to also install missing packages and `nihira-shell`:
 
-# Optional: build the local GTK 4 / libadwaita live-CSS watcher shim for Nautilus
+```bash
+curl -fsSL https://raw.githubusercontent.com/trentquacks/nihira-dotfiles/main/install.sh | bash -s -- --deps
+```
+
+<details>
+<summary>Installer options, manual stow, and uninstall</summary>
+
+### Installer flags
+
+```bash
+./install.sh --dry-run    # preview backups & actions without changing anything
+./install.sh --deps       # install missing Arch/AUR packages + nihira-shell
+./install.sh --no-shim    # skip building the local GTK 4 live-CSS shim
+./install.sh --uninstall  # unstow dotfiles and remove generated shim/theme slots
+```
+
+### Manual install
+
+```bash
+git clone https://github.com/trentquacks/nihira-dotfiles.git ~/nihira-dotfiles
+cd ~/nihira-dotfiles
+stow --no-folding -d ~/nihira-dotfiles -t ~ home
+stow --no-folding -d ~/nihira-dotfiles -t ~/.config .config
 ./extras/gtk4-live-css/build.sh
 ```
 
-Set `hooks.onThemeChange` in `~/.config/nihira-shell/config.json` to `~/bin/nihira-theme-hook`.
+</details>
 
-# Packages
+<details>
+<summary>What's included & packages</summary>
 
-### wm
+### Highlights
+
+- **Hyprland Lua** (`.config/hypr/conf/*.lua`) — modular config with zero-reload `hyprctl eval "NihiraTheme.sync()"` for borders and allowlisted glass opacity.
+- **Live theme hook** (`home/bin/nihira-theme-hook`) — keeps Kitty, Neovim, GTK 3 / Firefox (`Nihira-Live-{A,B}`), GTK 4 / Nautilus, Vesktop (in-place `quickCss.css`), Yazi, and Hyprland synced from `nihira-shell`.
+- **Local GTK 4 live-CSS shim** (`extras/gtk4-live-css/`) — lightweight `LD_PRELOAD` watcher scoped to Nautilus so open windows reload `gtk-4.0/gtk.css` live without replacing Arch's `gtk4` package.
+- **Apps** — Kitty, Neovim, Vesktop (`midnight`), Yazi, Fontconfig, and Bash (with inlined `chafa` banner).
+
+### Packages (Arch)
+
 ```bash
-hyprland hypridle hyprsunset hyprpm hyprpicker hyprpolkitagent xdg-desktop-portal-hyprland xdg-desktop-portal-gtk
+# official
+sudo pacman -S stow gcc hyprland hypridle hyprsunset hyprpolkitagent \
+  xdg-desktop-portal-hyprland xdg-desktop-portal-gtk \
+  kitty neovim yazi chafa nautilus firefox \
+  adwaita-fonts inter-font ttf-space-mono-nerd ttf-nerd-fonts-symbols
+
+# AUR
+yay -S awww vesktop colloid-gtk-theme-git bibata-cursor-theme-bin
 ```
 
-### shell
-```bash
-nihira-shell awww
-```
+Shell: [nihira-shell](https://github.com/trentquacks/nihira-shell)
 
-### terminal
-```bash
-kitty neovim yazi chafa
-```
+</details>
 
-### apps
-```bash
-nautilus firefox vesktop
-```
+<details>
+<summary>Keybinds</summary>
 
-### theming
-```bash
-colloid-gtk-theme-git bibata-cursor-theme-bin adwaita-fonts inter-font ttf-space-mono-nerd ttf-nerd-fonts-symbols
-```
+| Bind | Action |
+| :--- | :--- |
+| `Super + A` / `Super + E` | Terminal (`kitty`) / File manager (`nautilus`) |
+| `Super + P` / `Super + Shift + V` | App launcher / Clipboard (`nihira-shell`) |
+| `Super + Shift + G` | Toggle Solid ↔ Glass |
+| `Super + Shift + T` / `Super + Shift + W` | Theme picker / Wallpaper picker |
+| `Super + L` / `Ctrl + Alt + Del` | Lock screen / Power menu |
+| `Super + C` / `Super + V` | Close window / Toggle float (900×700 centered) |
+| `Super + G` / `Super + M` | Maximize / Fullscreen |
+| `Super + S` / `Super + Shift + S` | Region / Quick fullscreen screenshot (`hyprcapture`) |
+| `Super + Shift + H/J/K/L` | Resize active window |
+| `Super + 1..0` / `Super + Z` | Switch workspace / Scratchpad |
 
-# Notes
-- Hyprland config is split into modular Lua files under `.config/hypr/conf/`; theme borders and glass opacity sync live via `hyprctl eval "NihiraTheme.sync()"` without a full config reload.
-- `home/bin/nihira-theme-hook` keeps Kitty, Neovim, GTK 3 / Firefox (`Nihira-Live-{A,B}` alternating themes), GTK 4 / libadwaita, Vesktop (`quickCss.css` in-place), Yazi, and Hyprland in sync.
-- `extras/gtk4-live-css/` provides a lightweight local `LD_PRELOAD` watcher for open Nautilus windows without replacing Arch's system `gtk4` package.
+</details>
